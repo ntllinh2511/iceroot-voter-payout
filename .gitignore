@@ -1,0 +1,6 @@
+node_modules/
+*.sent.json
+*.irks
+*pass*.txt
+payout-*.csv
+__pycache__/

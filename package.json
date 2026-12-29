@@ -1,0 +1,11 @@
+{
+  "name": "voter-payout",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Plan, sign and send an IceRoot validator's reward-sharing payouts to its voters",
+  "license": "MIT",
+  "dependencies": {
+    "@iceroot-network/sdk": "file:../sdk-typescript/build/pack/iceroot-network-sdk-0.1.0.tgz"
+  }
+}
