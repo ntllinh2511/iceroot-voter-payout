@@ -2,10 +2,12 @@
 // pay.mjs - sign and send the batch files that voter_payout.py wrote.
 //
 // Runs on your own machine. The key is opened from an encrypted keystore with a passphrase
-// file, stays in the SDK's WebAssembly memory, and is wiped on exit. Nothing is sent unless
+// (typed at a hidden prompt, or read from --passphrase-file), stays in the SDK's WebAssembly
+// memory, and is wiped on exit. Nothing is sent unless
 // you pass --send and then type PAY (or pass --yes for a scheduled run).
 //
 //   node pay.mjs new-account --keystore payout.irks --passphrase-file pass.txt
+//   node pay.mjs import-account --keystore validator.irks --expect tice1...   # asks for the phrase, hidden
 //   node pay.mjs send --keystore payout.irks --passphrase-file pass.txt \
 //        --from tice1... payout-<validator>-<interval>-batch01.csv [batch02.csv ...]   # dry run
 //   ... add --send to sign and send.
@@ -37,7 +39,8 @@ function parseArgs(argv) {
     else if (a === "--network") o.network = val();
     else if (a === "--relay") o.relay = val();
     else if (a === "--from") o.from = val();
-    else if (a === "--index") o.index = Number(val());
+    else if (a === "--index") { o.index = Number(val()); o.indexGiven = true; }
+    else if (a === "--expect") o.expect = val();
     else if (a === "--memo") o.memo = val();
     else if (a === "--send") o.send = true;
     else if (a === "--yes") o.yes = true;
@@ -49,10 +52,36 @@ function parseArgs(argv) {
   return o;
 }
 function die(msg) { console.error(`error: ${msg}`); process.exit(2); }
-function readPass(file) {
-  if (!file) die("--passphrase-file is required");
-  const p = readFileSync(file, "utf8").replace(/\r?\n$/, "");
-  if (!p) die("the passphrase file is empty");
+function readHidden(prompt) {                 // reads a line from the terminal without echoing it
+  if (!process.stdin.isTTY) die("this needs a terminal: run the command yourself in a terminal window");
+  return new Promise((resolve) => {
+    const chars = [];
+    process.stdout.write(prompt);
+    process.stdin.setRawMode(true); process.stdin.setEncoding("utf8"); process.stdin.resume();
+    const finish = () => {
+      process.stdin.setRawMode(false); process.stdin.pause(); process.stdin.removeListener("data", onData);
+      process.stdout.write("\n"); const v = chars.join(""); chars.length = 0; resolve(v);
+    };
+    const onData = (s) => {
+      for (const ch of s) {
+        if (ch === "\r" || ch === "\n") return finish();
+        if (ch === "\u0003") { process.stdin.setRawMode(false); process.stdout.write("\n"); process.exit(130); }
+        if (ch === "\u007f" || ch === "\b") { chars.pop(); continue; }
+        chars.push(ch);
+      }
+    };
+    process.stdin.on("data", onData);
+  });
+}
+async function readPass(file, { confirm = false } = {}) {
+  if (file) {
+    const p = readFileSync(file, "utf8").replace(/\r?\n$/, "");
+    if (!p) die("the passphrase file is empty");
+    return p;
+  }
+  const p = await readHidden(confirm ? "New keystore passphrase: " : "Keystore passphrase: ");
+  if (!p) die("empty passphrase");
+  if (confirm && (await readHidden("Repeat the passphrase: ")) !== p) die("the two passphrases differ; nothing was written");
   return p;
 }
 function writeDurable(path, text) {           // write, fsync, rename: survives a crash
@@ -90,7 +119,7 @@ async function connect(o) {
 async function newAccount(o) {
   if (!o.keystore) die("--keystore is required");
   if (existsSync(o.keystore)) die(`${o.keystore} exists; refusing to overwrite it`);
-  const pass = readPass(o.passFile);
+  const pass = await readPass(o.passFile, { confirm: true });
   const profile = NETWORKS[o.network].profile(o);
   const phrase = Mnemonic.generate();
   const words = typeof phrase === "string" ? phrase : new TextDecoder().decode(phrase);
@@ -105,10 +134,40 @@ async function newAccount(o) {
   console.log(`Keystore written to ${o.keystore} (mode 0600). Keep only a day's payouts on this account.`);
 }
 
+// Stores an existing account (for example the validator account) in a keystore. The phrase is typed
+// at a hidden prompt and never printed; the keystore is written only if the phrase opens --expect.
+async function importAccount(o) {
+  if (!o.keystore) die("--keystore is required");
+  if (!o.expect) die("--expect <address> is required: the address this phrase must open");
+  if (existsSync(o.keystore)) die(`${o.keystore} exists; refusing to overwrite it`);
+  const profile = NETWORKS[o.network].profile(o);
+  const hrp = o.expect.split("1")[0];
+  console.log("Type or paste the recovery phrase on ONE line, then press Enter. Nothing is shown while you type.");
+  const text = (await readHidden("Recovery phrase: ")).trim().toLowerCase().split(/\s+/).join(" ");
+  const n = text ? text.split(" ").length : 0;
+  if (![18, 21, 24].includes(n)) die(`that was ${n} words; a recovery phrase has 18, 21 or 24. Nothing was written.`);
+  const enc = new TextEncoder();
+  const indexes = o.indexGiven ? [o.index] : [...Array(10).keys()];
+  let found = -1;
+  for (const i of indexes) {
+    let key;
+    try { key = IdKey.fromPhrase(enc.encode(text), profile, { index: i }); }
+    catch (e) { die(`the phrase was refused (${e.code ?? e.message}). Nothing was written.`); }
+    try { if (key.address(hrp) === o.expect) { found = i; break; } } finally { key.release(); }
+  }
+  if (found < 0) die(`this phrase does not open ${o.expect} at account index ${indexes.join(", ")}. Nothing was written.`);
+  console.log(`The phrase opens ${o.expect} (account index ${found}).`);
+  const pass = await readPass(o.passFile, { confirm: true });
+  writeDurable(o.keystore, Buffer.from(encrypt(enc.encode(text), enc.encode(pass), "desktop")).toString("base64") + "\n");
+  console.log(`Keystore written to ${o.keystore} (mode 0600).${found ? ` Pass --index ${found} to send.` : ""}`);
+}
+
 async function loadKey(o, profile) {
   if (!o.keystore) die("--keystore is required");
   const stored = readFileSync(o.keystore, "utf8").trim();
-  const opened = decrypt(Buffer.from(stored, "base64"), readPass(o.passFile));
+  let opened;
+  try { opened = decrypt(Buffer.from(stored, "base64"), await readPass(o.passFile)); }
+  catch (e) { die(e.code === "WrongPasswordOrCorrupt" ? "wrong passphrase (or the keystore was changed); nothing was signed" : `cannot open the keystore (${e.code ?? e.message})`); }
   return IdKey.fromPhrase(opened.phrase, profile, { index: o.index });   // wipes opened.phrase
 }
 
@@ -216,5 +275,6 @@ await initId();
 const [cmd, ...rest] = process.argv.slice(2);
 const o = parseArgs(rest);
 if (cmd === "new-account") await newAccount(o);
+else if (cmd === "import-account") await importAccount(o);
 else if (cmd === "send") await send(o);
-else die("usage: pay.mjs new-account|send [options] (see the top of this file)");
+else die("usage: pay.mjs new-account|import-account|send [options] (see the top of this file)");

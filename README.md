@@ -68,8 +68,19 @@ node pay.mjs send ... --send
 python3 voter_payout.py <validator> --refresh
 ```
 
+**Passphrase at a prompt.** Leave out `--passphrase-file` and `new-account`, `import-account` and `send` ask for the passphrase at a hidden terminal prompt. Then no file on the machine can unlock the key, and nothing can be signed unless you are there to type it. Keep `--passphrase-file` only for a scheduled job, with a payout account that holds a day's payouts.
+
+**An existing account.** To pay from an account you already have (for example while terms still name the validator account, which you cannot change for the current and next interval):
+
+```bash
+# asks for the recovery phrase at a hidden prompt; writes the keystore only if the phrase opens --expect
+node pay.mjs import-account --keystore account.irks --expect <address>
+```
+
+It tries account indexes 0–9 and tells you which one matched (pass `--index N` to `send` if it is not 0). The phrase is never printed or written in clear. A validator account's key on a server can sign more than payouts (for example a resignation), so prefer a separate payout account, and keep this to a test network or a short transition.
+
 Safety:
-- It refuses a keystore that does not open the `--from` address.
+- It refuses a keystore that does not open the `--from` address, and a wrong passphrase, before anything is signed.
 - It refuses a relay on another chain; testnet is pinned to chain 17668 and its genesis hash.
 - It refuses a balance that does not cover the amounts and fees.
 - It refuses a batch with more than 256 recipients or a duplicate recipient.
