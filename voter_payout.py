@@ -9,7 +9,9 @@ For one sharing interval it:
      (current voters from the relay, past voters from the indexer's vote history),
   3. asks the indexer's /validator/sharing what each of them is owed (expected)
      and has already received (credited), one heavy read at a time, with a resumable cache,
-  4. splits what is still owed into transfers of at most 256 recipients,
+  4. splits what is still owed into transfers of at most 256 recipients whose balance rows
+     (with the payer's own) stay under the relay's limit of 4,096, and leaves out, with a
+     note, a voter who holds too many assets to be paid by any transfer,
      prices each one with the relay's live fee schedule, and flags payouts smaller
      than the fee they add,
   5. writes CSV files you can check and pay from, and a summary.
@@ -27,6 +29,11 @@ NET = {"blockchain": "iceroot", "network": "testnet"}
 DEFAULT_INDEXER = "https://api-testnet.iceroot.com/indexer/api"
 DEFAULT_RELAY = "http://127.0.0.1:17669/api"
 MAX_OUTPUTS = 256                 # TRANSFER output limit (wallets_send-receive.md)
+# A relay refuses a transfer (too_many_balance_rows) when the balances its recipients hold, once per
+# credit, plus the payer's own (counted for at most half of the limit) pass 4,096 (assets.md section 13,
+# indexer.md section 6.8). Anyone can send a voter assets, so this is read again before every payout.
+ROW_LIMIT = 4096
+DEFAULT_ROW_BUDGET = 3584         # leave room below the limit: balances can grow before the block
 # Size of a ROOT TRANSFER from an account that has already sent before, measured from
 # chain transactions: 3,414 bytes plus 48 bytes per output (empty memo).
 TX_BASE_BYTES, TX_OUTPUT_BYTES, FIRST_TX_KEY_BYTES = 3414, 48, 1952
@@ -191,6 +198,8 @@ def main():
     ap.add_argument("--interval", type=int, help="start_seconds of the interval to pay (default: newest settling)")
     ap.add_argument("--min-payout", default="0", help="skip recipients owed less than this many ROOT (default 0: pay everyone)")
     ap.add_argument("--batch-size", type=int, default=MAX_OUTPUTS, help="recipients per transfer, at most 256")
+    ap.add_argument("--row-budget", type=int, default=DEFAULT_ROW_BUDGET,
+                    help=f"most balance rows per transfer, with the payer's own (limit {ROW_LIMIT}, default {DEFAULT_ROW_BUDGET})")
     ap.add_argument("--memo", default="", help="memo for the payout transfers (public, max 255 bytes)")
     ap.add_argument("--out", default=".", help="folder for the CSV files")
     ap.add_argument("--delay", type=float, default=1.0, help="seconds between requests; heavy reads wait twice this")
@@ -201,6 +210,8 @@ def main():
     verbose = not a.quiet
     if not 1 <= a.batch_size <= MAX_OUTPUTS:
         raise SystemExit("--batch-size must be 1..256")
+    if not 1 <= a.row_budget <= ROW_LIMIT:
+        raise SystemExit(f"--row-budget must be 1..{ROW_LIMIT}")
     memo_bytes = len(a.memo.strip().encode())
     if memo_bytes > 255:
         raise SystemExit("memo is longer than 255 bytes")
@@ -293,30 +304,62 @@ def main():
 
     os.makedirs(a.out, exist_ok=True)
     tag = f"{a.validator}-{iv['start_seconds']}"
+    balance = None
+    bal = relay.post("/account/balance", {"account_identifier": {"address": payout}})
+    balance = sum(int(b["value"]) for b in bal.get("balances", []) if b.get("currency", {}).get("symbol") in ("tROOT", "ROOT"))
+    own = min(len(bal.get("balances") or []), ROW_LIMIT // 2)   # the payer's rows count for at most half
+
+    # Balance rows of every recipient, read now from the relay (indexer.md section 6.8).
+    if verbose and pay:
+        print(f"  reading the balances of {len(pay)} recipients from the relay, about {len(pay) * relay.delay / 60:.0f} min", file=sys.stderr)
+    held = {}
+    for addr, _ in pay:
+        r = relay.post("/account/balance", {"account_identifier": {"address": addr}})
+        held[addr] = len(r.get("balances") or [])
+    blocked = [(addr, rem) for addr, rem in pay if own + held[addr] > ROW_LIMIT]
+    pay = [(addr, rem) for addr, rem in pay if own + held[addr] <= ROW_LIMIT]
+    for row in rows:
+        if any(row[0] == b for b, _ in blocked):
+            row[4] = "too many assets to be paid by a transfer"
     with open(os.path.join(a.out, f"payout-{tag}-voters.csv"), "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["address", "expected_root", "credited_root", "remaining_root", "action", "smaller_than_its_fee", "why_measured"])
-        w.writerows(rows)
+        w.writerow(["address", "expected_root", "credited_root", "remaining_root", "action", "smaller_than_its_fee", "why_measured", "balance_rows"])
+        w.writerows([r + [held.get(r[0], "")] for r in rows])
 
-    balance = None
-    try:
-        bal = relay.post("/account/balance", {"account_identifier": {"address": payout}})
-        balance = sum(int(b["value"]) for b in bal.get("balances", []) if b.get("currency", {}).get("symbol") in ("tROOT", "ROOT"))
-    except SystemExit:
-        pass
+    # Pack: at most --batch-size recipients, and own + their rows within --row-budget. A voter whose
+    # rows alone pass the budget (but not the limit) gets a transfer of its own.
+    batches, cur, cur_rows = [], [], own
+    for addr, rem in pay:
+        r = held[addr]
+        if cur and (len(cur) >= a.batch_size or cur_rows + r > a.row_budget):
+            batches.append(cur); cur, cur_rows = [], own
+        cur.append((addr, rem)); cur_rows += r
+    if cur:
+        batches.append(cur)
 
-    batches = [pay[i:i + a.batch_size] for i in range(0, len(pay), a.batch_size)]
+    # New batch files never reuse the name of a batch that pay.mjs has signed (it keeps a journal,
+    # <batch>.sent.json, and would skip a confirmed one). Unsigned files of an earlier plan are replaced.
+    names = lambda: os.listdir(a.out)
+    pfx = lambda run: f"payout-{tag}-r{run}-" if run > 1 else f"payout-{tag}-"
+    run = 1
+    while any(n.startswith(pfx(run) + "batch") and n.endswith(".sent.json") for n in names()):
+        run += 1
+    prefix = pfx(run)
+    for n in names():
+        if n.startswith(prefix + "batch") and n.endswith(".csv"):
+            os.remove(os.path.join(a.out, n))
     total_pay = total_fee = 0
     for b, chunk in enumerate(batches, 1):
         size = TX_BASE_BYTES + TX_OUTPUT_BYTES * len(chunk) + memo_bytes
         fee = (addon + math.ceil(max(size - allowance, 0) / 2)) * min_fee
         amount = sum(x[1] for x in chunk)
         total_pay += amount; total_fee += fee
-        with open(os.path.join(a.out, f"payout-{tag}-batch{b:02d}.csv"), "w", newline="") as f:
+        with open(os.path.join(a.out, f"{prefix}batch{b:02d}.csv"), "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(["recipient", "amount_root"])
             w.writerows([[addr, roots(units)] for addr, units in chunk])
-        print(f"  batch {b:02d}: {len(chunk)} recipients, {roots(amount)} ROOT, fee about {roots(fee)} ROOT")
+        rows_n = own + sum(held[x[0]] for x in chunk)
+        print(f"  batch {b:02d}: {len(chunk)} recipients, {roots(amount)} ROOT, fee about {roots(fee)} ROOT, {rows_n} balance rows")
 
     # Completeness: the voters' expected shares must add up to the interval's expected total.
     measured = sum(int(cache[v]["expected"]) for v in voters)
@@ -334,11 +377,17 @@ def main():
     if dust_n:
         print(f"  {dust_n} payouts ({roots(dust_amt)} ROOT in all) are smaller than the {roots(per_output_fee)} ROOT fee each adds."
               f" Skipping them with --min-payout leaves them as a public shortfall.")
+    if blocked:
+        print(f"  LEFT OUT: {len(blocked)} voter(s) hold too many assets to be paid by any transfer now"
+              f" ({roots(sum(r for _, r in blocked))} ROOT). Tell them that burning or sending away some assets"
+              f" makes the account payable; they stay a public shortfall until then:")
+        for addr, rem in blocked:
+            print(f"    {addr}: {held[addr]} balance rows, owed {roots(rem)} ROOT")
     if balance is not None:
         need = total_pay + total_fee
         ok = "enough" if balance >= need else "NOT ENOUGH"
         print(f"  payout address balance {roots(balance)} ROOT, needs {roots(need)}: {ok}")
-    print(f"  files: {os.path.abspath(a.out)}/payout-{tag}-*.csv")
+    print(f"  files: {os.path.abspath(a.out)}/{prefix}batch*.csv")
     print("  Fees are an estimate from measured transfer sizes; the wallet's review shows the exact fee."
           " An account's first transfer is larger because it carries its public key.")
     print("After paying, run again with --refresh to confirm every voter shows as credited.")

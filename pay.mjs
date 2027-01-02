@@ -14,8 +14,16 @@
 //
 // Every signed transaction is written to <batch>.sent.json before it is submitted. If a run is
 // interrupted, the next run resends that same signed transaction instead of building a new one,
-// so a batch can never be paid twice.
+// so a batch can never be paid twice. The journal holds the batch file's SHA-256: a file changed
+// after it was signed is refused.
+//
+// Before signing, each batch's recipients are read again at the relay: a relay refuses a transfer
+// whose recipients' balance rows, with the payer's own (at most half counted), pass 4,096
+// (indexer.md section 6.8). Such a batch is not signed. A refused batch uses no nonce and does not
+// stop the batches after it; run voter_payout.py again to plan what is still owed. A payment counts
+// only when the indexer finds its transaction id in a block.
 import { readFileSync, writeFileSync, existsSync, openSync, fsyncSync, closeSync, renameSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { createInterface } from "node:readline/promises";
 import { IceRootError, Mnemonic, init } from "@iceroot-network/sdk";
 import { encrypt, decrypt } from "@iceroot-network/sdk/keystore";
@@ -28,9 +36,12 @@ const NETWORKS = {
             profile: (o) => profiles.idDevnet({ relays: [o.relay] }) },
 };
 const MAX_OUTPUTS = 256;
+const ROW_LIMIT = 4096;
+const DEFAULT_INDEXER = "https://api-testnet.iceroot.com/indexer/api";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function parseArgs(argv) {
-  const o = { _: [], network: "testnet", index: 0, memo: "", send: false, yes: false };
+  const o = { _: [], network: "testnet", index: 0, memo: "", send: false, yes: false, indexer: DEFAULT_INDEXER };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const val = () => { if (i + 1 >= argv.length) die(`${a} needs a value`); return argv[++i]; };
@@ -42,6 +53,7 @@ function parseArgs(argv) {
     else if (a === "--index") { o.index = Number(val()); o.indexGiven = true; }
     else if (a === "--expect") o.expect = val();
     else if (a === "--memo") o.memo = val();
+    else if (a === "--indexer") o.indexer = val().replace(/\/+$/, "");
     else if (a === "--send") o.send = true;
     else if (a === "--yes") o.yes = true;
     else if (a.startsWith("--")) die(`unknown option ${a}`);
@@ -90,6 +102,7 @@ function writeDurable(path, text) {           // write, fsync, rename: survives 
   const fd = openSync(tmp, "r"); fsyncSync(fd); closeSync(fd);
   renameSync(tmp, path);
 }
+function digest(file) { return createHash("sha256").update(readFileSync(file)).digest("hex"); }
 function readBatch(file) {
   const lines = readFileSync(file, "utf8").split(/\r?\n/).filter((l) => l.trim());
   if (lines[0]?.trim() !== "recipient,amount_root") die(`${file}: not a batch file (header recipient,amount_root)`);
@@ -189,19 +202,55 @@ async function submitOnce(relay, hex, id) {
   return { unknown: "no verdict for this transaction" };
 }
 
-async function waitConfirmed(relay, address, nonce) {
+async function waitNonce(relay, address, nonce) {
   for (let i = 0; i < 120; i++) {                          // about 5 minutes
     const d = await relay.request("accountDetails", { address });
     if (BigInt(d.nonce) >= nonce) return true;
-    await new Promise((r) => setTimeout(r, 2500));
+    await sleep(2500);
   }
   return false;
 }
 
+// The block that holds transaction `id`, as the indexer sees it (indexer.md sections 2.1 and 6.8),
+// or null when it has not found it within about 3 minutes.
+async function inBlock(indexer, id) {
+  for (let i = 0; i < 36; i++) {
+    try {
+      const r = await fetch(`${indexer}/search/transactions`, { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ network_identifier: { blockchain: "iceroot", network: "testnet" }, transaction_identifier: { hash: id } }) });
+      if (r.ok) {
+        const d = await r.json();
+        if (d.total_count >= 1) return d.transactions?.[0]?.block_identifier?.index ?? "?";
+      }
+    } catch { /* the indexer may be busy: ask again */ }
+    await sleep(5000);
+  }
+  return null;
+}
+
+// Balance rows of the batch as a relay counts them: each recipient's balances once, and the
+// payer's own for at most half of the limit.
+async function batchRows(relay, own, outputs) {
+  let rows = Math.min(own, ROW_LIMIT / 2), largest = 0;
+  for (const x of outputs) {
+    const b = await relay.request("accountBalance", { address: x.address });
+    const n = (b.balances ?? []).length;
+    rows += n; largest = Math.max(largest, n);
+    await sleep(350);                                      // stay under 3 requests a second
+  }
+  return { rows, single: Math.min(own, ROW_LIMIT / 2) + largest };
+}
+
+const readJournal = (b) => (existsSync(b.journal) ? JSON.parse(readFileSync(b.journal, "utf8")) : null);
+
 async function send(o) {
   if (!o.from) die("--from <payout address> is required: the account the batches must be paid from");
   if (!o._.length) die("name at least one batch file");
-  const batches = o._.map((f) => ({ file: f, outputs: readBatch(f), journal: `${f}.sent.json` }));
+  const batches = o._.map((f) => ({ file: f, outputs: readBatch(f), journal: `${f}.sent.json`, digest: digest(f) }));
+  for (const b of batches) {
+    const j = readJournal(b);
+    if (j?.digest && j.digest !== b.digest) die(`${b.file} changed after it was signed as ${j.id}: it is not the batch in ${b.journal}`);
+  }
   const { relay, chain, profile } = await connect(o);
   const key = await loadKey(o, profile);
   try {
@@ -211,34 +260,36 @@ async function send(o) {
     const details = await relay.request("accountDetails", { address });
     const bal = await relay.request("accountBalance", { address });
     const balance = BigInt(bal.balances.find((b) => b.currency?.symbol?.endsWith("ROOT"))?.value ?? 0);
-    // New transfers take nonces after the pool's and after any signed-but-unconfirmed journal entry,
-    // so a resent transaction and a new one never share a nonce.
-    let nonce = BigInt(details.mempool_nonce);
+    const own = (bal.balances ?? []).length;
+    // New transfers take nonces after the pool's and after any signed journal entry that may still
+    // be waiting, so a resent transaction and a new one never share a nonce. A refused one used none.
+    let next = BigInt(details.mempool_nonce);
     for (const b of batches) {
-      if (!existsSync(b.journal)) continue;
-      const j = JSON.parse(readFileSync(b.journal, "utf8"));
-      if (j.state !== "confirmed" && BigInt(j.nonce) > nonce) nonce = BigInt(j.nonce);
+      const j = readJournal(b);
+      if (j && j.state !== "confirmed" && j.state !== "refused" && BigInt(j.nonce) > next) next = BigInt(j.nonce);
     }
-    let need = 0n;
-    console.log(`Network ${chain.name ?? o.network}, relay ${o.relay}`);
-    console.log(`Paying from ${address}, balance ${Root.format(balance)} ROOT\n`);
+    console.log(`Network ${chain.name ?? o.network}, relay ${o.relay}, indexer ${o.indexer}`);
+    console.log(`Paying from ${address}, balance ${Root.format(balance)} ROOT, ${own} balance row(s) of its own\n`);
     const plan = [];
+    let need = 0n;
     for (const b of batches) {
       const total = b.outputs.reduce((s, x) => s + x.amount, 0n);
-      if (existsSync(b.journal)) {
-        const j = JSON.parse(readFileSync(b.journal, "utf8"));
+      const j = readJournal(b);
+      if (j) {
         console.log(`${b.file}: already signed as ${j.id} (nonce ${j.nonce}), state ${j.state}`);
         plan.push({ ...b, j, total });
         continue;
       }
-      nonce += 1n;
-      const draft = IdBuilder.create(chain, fees, address, nonce, { memo: o.memo }).transfer(b.outputs);
-      need += total + draft.summary.fee;
-      console.log(`${b.file}: ${b.outputs.length} recipients, ${Root.format(total)} ROOT, fee ${Root.format(draft.summary.fee)} ROOT, nonce ${nonce}`);
-      plan.push({ ...b, draft, nonce, total });
+      const r = await batchRows(relay, own, b.outputs);
+      const draft = IdBuilder.create(chain, fees, address, next + 1n, { memo: o.memo }).transfer(b.outputs);
+      const over = r.rows > ROW_LIMIT;
+      console.log(`${b.file}: ${b.outputs.length} recipients, ${Root.format(total)} ROOT, fee ${Root.format(draft.summary.fee)} ROOT, ` +
+        `${r.rows} balance rows${over ? ` (OVER the limit of ${ROW_LIMIT}: will not be signed)` : ""}`);
+      if (!over) need += total + draft.summary.fee;
+      plan.push({ ...b, total, over, single: r.single });
     }
+    if (need > balance) die(`the balance (${Root.format(balance)} ROOT) does not cover these payouts and fees (${Root.format(need)} ROOT)`);
     console.log(`\nNew to sign: ${Root.format(need)} ROOT in all (amounts and fees). Balance after: ${Root.format(balance - need)} ROOT`);
-    if (need > balance) die("the balance does not cover these payouts and fees");
     if (!o.send) { console.log("\nDry run: nothing was signed or sent. Add --send to pay."); return; }
     if (!o.yes) {
       const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -246,27 +297,49 @@ async function send(o) {
       rl.close();
       if (answer !== "PAY") { console.log("Nothing sent."); return; }
     }
+    const problems = [];
     for (const p of plan) {
       let j = p.j;
       if (j?.state === "confirmed") continue;
+      if (j?.state === "refused") { problems.push(`${p.file}: refused earlier (${j.reason}); plan again with voter_payout.py`); continue; }
+      if (!j && p.over) {
+        problems.push(`${p.file}: not signed, its recipients hold more than ${ROW_LIMIT} balance rows` +
+          (p.single > ROW_LIMIT ? " and one of them is over the limit alone" : ": plan again, voter_payout.py splits it"));
+        continue;
+      }
       if (!j) {
-        const tx = p.draft.sign(key);
-        j = { id: p.draft.id, nonce: String(p.nonce), hex: tx.hex, recipients: p.outputs.length,
+        // The nonce is taken here, when the batch is signed: a batch refused before it keeps its nonce free.
+        const draft = IdBuilder.create(chain, fees, address, next + 1n, { memo: o.memo }).transfer(p.outputs);
+        const tx = draft.sign(key);
+        j = { id: draft.id, nonce: String(next + 1n), hex: tx.hex, recipients: p.outputs.length, digest: p.digest,
               total: Root.format(p.total), state: "signed", at: new Date().toISOString() };
         writeDurable(p.journal, JSON.stringify(j, null, 1));   // stored before it is sent
       }
       const r = await submitOnce(relay, j.hex, j.id);
       if (r.refused) {
         j.state = "refused"; j.reason = r.refused; writeDurable(p.journal, JSON.stringify(j, null, 1));
-        die(`${p.file}: refused (${r.refused}). Later batches were not sent. Delete ${p.journal} only once you are sure this transaction is not on chain.`);
+        problems.push(`${p.file}: refused by the relay (${r.refused}). Its nonce stays free; later batches go on.`);
+        continue;
       }
+      if (BigInt(j.nonce) > next) next = BigInt(j.nonce);
       if (r.unknown) die(`${p.file}: outcome unknown (${r.unknown}). Run again: it resends the same signed transaction ${j.id}.`);
       process.stdout.write(`${p.file}: sent ${j.id}, waiting for a block... `);
-      if (!(await waitConfirmed(relay, address, BigInt(j.nonce)))) die("not in a block after 5 minutes; run again later to resend the same transaction");
-      j.state = "confirmed"; writeDurable(p.journal, JSON.stringify(j, null, 1));
-      console.log("in a block");
+      if (!(await waitNonce(relay, address, BigInt(j.nonce)))) die("not in a block after 5 minutes; run again later to resend the same transaction");
+      const block = await inBlock(o.indexer, j.id);
+      if (block === null) {
+        j.state = "nonce-used"; writeDurable(p.journal, JSON.stringify(j, null, 1));
+        problems.push(`${p.file}: the nonce was used but the indexer does not show ${j.id} in a block yet; check it before paying again`);
+        console.log("nonce used, not yet seen by the indexer");
+        continue;
+      }
+      j.state = "confirmed"; j.block = block; writeDurable(p.journal, JSON.stringify(j, null, 1));
+      console.log(`in block ${block}`);
     }
-    console.log("\nDone. Run voter_payout.py again with --refresh to check that every voter is credited.");
+    if (problems.length) {
+      console.log("\nNot all batches were paid:");
+      for (const m of problems) console.log(`  - ${m}`);
+      process.exitCode = 1;
+    } else console.log("\nDone: every batch is in a block. Check the total with voter_payout.py --refresh, or the indexer's /validator/sharing.");
   } finally { key.release(); }
 }
 
